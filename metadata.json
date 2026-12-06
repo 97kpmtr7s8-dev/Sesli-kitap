@@ -1,0 +1,6 @@
+{
+  "name": "Sesli Sayfa",
+  "description": "Kitaplarınızı, belgelerinizi ve sayfa fotoğraflarınızı doğal stüdyo sesiyle sesli dinleyin, paragraf takibi ve kenar notlarıyla okuyun.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
