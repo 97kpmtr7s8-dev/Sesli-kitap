@@ -11,7 +11,7 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT) || 3000;
 const IS_PROD = process.env.NODE_ENV === "production";
 
-const VALID_VOICES = new Set(["Kore", "Charon", "Zephyr", "Fenrir", "Puck"]);
+const VALID_VOICES = new Set(["Charon", "Fenrir", "Puck"]);
 const VALID_OCR_MIMES = new Set([
   "image/jpeg",
   "image/png",
@@ -540,7 +540,7 @@ async function createServer() {
         : rawStyle ||
           "Warm, deep, natural male Turkish literary audiobook narrator with clear diction and unhurried pacing";
 
-      const cacheKey = `${safeVoice}|${baseStyle}|ar:${arabicAware ? "1" : "0"}|em:${
+      const cacheKey = `male-v2|${safeVoice}|${baseStyle}|ar:${arabicAware ? "1" : "0"}|em:${
         emotionalProsody ? "1" : "0"
       }|${trimmedText}`;
       const cached = getCachedTts(cacheKey);
@@ -617,6 +617,9 @@ async function createServer() {
           finalStyle = `${finalStyle} Pronounce any Arabic words, Arabic-origin loanwords, and elongated vowels (â, î, û) accurately and naturally.`;
         }
       }
+
+      // Lock adult male baritone voice consistency throughout the entire paragraph
+      finalStyle = `${finalStyle} Strictly maintain a deep, warm adult male baritone voice throughout the entire reading — never switch to a female voice.`;
 
       let audioBase64: string | undefined;
       let hitQuotaOnAllModels = true;

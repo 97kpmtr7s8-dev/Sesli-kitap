@@ -37,7 +37,7 @@ export interface ReadingProgress {
   updatedAt: number;
 }
 
-export type VoiceId = "Kore" | "Charon" | "Zephyr" | "Fenrir" | "Puck";
+export type VoiceId = "Charon" | "Fenrir" | "Puck";
 
 export interface NarratorVoice {
   id: VoiceId;

@@ -31,6 +31,73 @@ type StudioFetchResult =
   | { kind: "audio"; clip: CachedClip }
   | { kind: "fallback"; prosody: ProsodyAnalysis | null; notice: string };
 
+const TR_MALE_VOICE_PATTERN =
+  /ahmet|tolga|cem|mehmet|emre|kerem|murat|burak|kemal|mustafa|ali|ömer|omer|hakan|serkan|kaan|eren|arda|yusuf|onur|barış|baris|gökhan|gokhan|mert|sinan|taha|erkek|male|man\b|tr-tr-x-tmf/i;
+
+const AR_MALE_VOICE_PATTERN =
+  /maged|majed|tarik|tariq|naayf|hamid|hamed|shakir|bassel|omar|fahed|jamal|salman|bader|abdullah|rami|laith|hani|taim|ameer|amir|ibrahim|hassan|kareem|karim|walid|sami|fadi|nabil|nizar|mazen|adel|mansour|male|man\b|ar-xa-x-ard|ar-xa-x-are/i;
+
+const KNOWN_FEMALE_VOICE_PATTERN =
+  /yelda|emel|seda|filiz|elif|ayşe|ayse|zeynep|merve|selin|defne|aslı|asli|hülya|hulya|esra|melis|laila|leila|mariam|salma|zariyah|fatima|noor|amira|rana|sana|reem|lana|amina|hoda|zeina|female|kadın|kadin|woman|tr-tr-x-ama|tr-tr-x-efu|tr-tr-x-mfm|ar-xa-x-arz|ar-xa-x-arc/i;
+
+function pickMaleBrowserVoice(
+  voices: SpeechSynthesisVoice[],
+  langPrefix: "tr" | "ar"
+): { voice: SpeechSynthesisVoice | null; isNativeMale: boolean } {
+  const langVoices = voices.filter((v) =>
+    v.lang.toLowerCase().startsWith(langPrefix)
+  );
+  if (langVoices.length === 0) {
+    return { voice: null, isNativeMale: false };
+  }
+
+  const malePattern =
+    langPrefix === "ar" ? AR_MALE_VOICE_PATTERN : TR_MALE_VOICE_PATTERN;
+
+  // 1. Prefer Natural / Online / local explicitly male voices
+  const maleMatches = langVoices.filter(
+    (v) => malePattern.test(v.name) && !KNOWN_FEMALE_VOICE_PATTERN.test(v.name)
+  );
+  if (maleMatches.length > 0) {
+    const naturalMale =
+      maleMatches.find((v) => /natural|online|enhanced|premium/i.test(v.name)) ??
+      maleMatches[0];
+    return { voice: naturalMale, isNativeMale: true };
+  }
+
+  // 2. Otherwise pick any voice in that language that is NOT a known female voice
+  const nonFemale = langVoices.find(
+    (v) => !KNOWN_FEMALE_VOICE_PATTERN.test(v.name)
+  );
+  if (nonFemale) {
+    return { voice: nonFemale, isNativeMale: false };
+  }
+
+  // 3. Only female voices installed on OS — return first and apply deep male pitch shift
+  return { voice: langVoices[0], isNativeMale: false };
+}
+
+function getLoadedBrowserVoices(): Promise<SpeechSynthesisVoice[]> {
+  if (typeof window === "undefined" || !("speechSynthesis" in window)) {
+    return Promise.resolve([]);
+  }
+  const existing = window.speechSynthesis.getVoices();
+  if (existing.length > 0) {
+    return Promise.resolve(existing);
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      window.speechSynthesis.removeEventListener("voiceschanged", finish);
+      resolve(window.speechSynthesis.getVoices());
+    };
+    window.speechSynthesis.addEventListener("voiceschanged", finish);
+    window.setTimeout(finish, 350);
+  });
+}
+
 interface UseBookNarratorArgs {
   book: Book;
   chapterIndex: number;
@@ -110,6 +177,11 @@ export function useBookNarrator({
 
     audio.addEventListener("timeupdate", onTimeUpdate);
     audio.addEventListener("loadedmetadata", onLoadedMetadata);
+
+    // Warm up browser speech synthesis voice list early so male voices are ready immediately
+    if (typeof window !== "undefined" && "speechSynthesis" in window) {
+      window.speechSynthesis.getVoices();
+    }
 
     return () => {
       audio.pause();
@@ -357,7 +429,7 @@ export function useBookNarrator({
         void playSegment(next.cIdx, next.pIdx);
       };
 
-      const speakWithBrowserEngine = (
+      const speakWithBrowserEngine = async (
         serverProsody: ProsodyAnalysis | null = null
       ) => {
         if (typeof window === "undefined" || !("speechSynthesis" in window)) {
@@ -369,6 +441,9 @@ export function useBookNarrator({
           return;
         }
 
+        const voices = await getLoadedBrowserVoices();
+        if (playRequestIdRef.current !== reqId) return;
+
         activePlaybackModeRef.current = "browser";
         setIsLoadingAudio(false);
         setIsPlaying(true);
@@ -378,19 +453,8 @@ export function useBookNarrator({
         const estSec = Math.max(2, approxWords / 2.2 / speed);
         setDuration(estSec);
 
-        const voices = window.speechSynthesis.getVoices();
-        const trVoices = voices.filter((v) =>
-          v.lang.toLowerCase().startsWith("tr")
-        );
-        const arVoices = voices.filter((v) =>
-          v.lang.toLowerCase().startsWith("ar")
-        );
-        const trMalePattern = /ahmet|tolga|cem|mehmet|emre|kerem|erkek|male/i;
-        const arMalePattern = /maged|tarik|naayf|hamid|shakir|hamed|bassel|male/i;
-        const trMaleVoice =
-          trVoices.find((v) => trMalePattern.test(v.name)) ?? null;
-        const arMaleVoice =
-          arVoices.find((v) => arMalePattern.test(v.name)) ?? null;
+        const trPick = pickMaleBrowserVoice(voices, "tr");
+        const arPick = pickMaleBrowserVoice(voices, "ar");
 
         const isArabicParagraph = isPredominantlyArabic(text);
         const rawSegments =
@@ -526,15 +590,18 @@ export function useBookNarrator({
 
           const utterance = new SpeechSynthesisUtterance(seg.text);
           let segRate = Math.min(2.0, Math.max(0.65, speed * moodRateFactor));
-          let basePitch = (seg.isArabic ? 0.88 : 0.85) + moodPitchDelta;
+          const activePick = seg.isArabic ? arPick : trPick;
+          // Native male voices sound best around 0.94; non-male/female OS fallback voices are deeply pitched down into male baritone range
+          let basePitch =
+            (activePick.isNativeMale ? 0.94 : 0.62) + moodPitchDelta * 0.7;
 
           if (emotionalProsody) {
             if (seg.punctuationKind === "exclamation") {
               segRate = Math.min(2.0, segRate * 1.04);
-              basePitch += 0.08;
+              basePitch += activePick.isNativeMale ? 0.05 : 0.04;
             } else if (seg.punctuationKind === "question") {
               segRate = Math.max(0.65, segRate * 0.96);
-              basePitch += 0.06;
+              basePitch += activePick.isNativeMale ? 0.04 : 0.03;
             } else if (seg.punctuationKind === "ellipsis") {
               segRate = Math.max(0.65, segRate * 0.9);
               basePitch -= 0.03;
@@ -542,31 +609,14 @@ export function useBookNarrator({
           }
 
           utterance.rate = segRate;
-          const clampedPitch = Math.min(1.4, Math.max(0.6, basePitch));
-
-          if (seg.isArabic) {
-            utterance.lang = "ar-SA";
-            if (arMaleVoice) {
-              utterance.voice = arMaleVoice;
-              if (emotionalProsody) {
-                utterance.pitch = Math.min(1.4, Math.max(0.65, clampedPitch + 0.08));
-              }
-            } else if (arVoices[0]) {
-              utterance.voice = arVoices[0];
-              utterance.pitch = clampedPitch;
-            }
-          } else {
-            utterance.lang = "tr-TR";
-            if (trMaleVoice) {
-              utterance.voice = trMaleVoice;
-              if (emotionalProsody) {
-                utterance.pitch = Math.min(1.4, Math.max(0.65, clampedPitch + 0.1));
-              }
-            } else if (trVoices[0]) {
-              utterance.voice = trVoices[0];
-              utterance.pitch = clampedPitch;
-            }
+          utterance.lang = seg.isArabic ? "ar-SA" : "tr-TR";
+          if (activePick.voice) {
+            utterance.voice = activePick.voice;
           }
+          // Strictly clamp pitch so fallback voices stay firmly in deep male register and native male voices never sound shrill
+          utterance.pitch = activePick.isNativeMale
+            ? Math.min(1.02, Math.max(0.84, basePitch))
+            : Math.min(0.7, Math.max(0.54, basePitch));
 
           utterance.onboundary = (ev) => {
             if (playRequestIdRef.current !== reqId) return;
@@ -618,7 +668,7 @@ export function useBookNarrator({
 
       if (engine === "browser") {
         setFallbackNotice(null);
-        speakWithBrowserEngine(null);
+        await speakWithBrowserEngine(null);
         return;
       }
 
@@ -649,7 +699,7 @@ export function useBookNarrator({
 
         if (result.kind === "fallback") {
           setFallbackNotice(result.notice);
-          speakWithBrowserEngine(result.prosody);
+          await speakWithBrowserEngine(result.prosody);
           return;
         }
 
