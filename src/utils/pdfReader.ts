@@ -6,6 +6,7 @@ import {
   isPredominantlyArabic,
   normalizeArabicText,
 } from "./arabicText";
+import { postAppApi } from "./clientGeminiApi";
 import { parseRawTextIntoChapters } from "./textParser";
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
@@ -228,15 +229,17 @@ export async function compressImageFileToJpegBase64(
   });
 }
 
-async function ocrImageBase64(
-  fileBase64: string,
-  mimeType: string,
+async function ocrImageBatch(
+  pages: Array<{ fileBase64: string; mimeType: string; pageNum: number }>,
   fileName: string
-): Promise<{ title?: string; author?: string; paragraphs: string[] }> {
-  const res = await fetch("/api/extract-text", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ fileBase64, mimeType, fileName }),
+): Promise<{
+  title?: string;
+  author?: string;
+  chapters: Array<{ title: string; paragraphs: string[] }>;
+}> {
+  const res = await postAppApi("/api/extract-text", {
+    pages,
+    fileName,
   });
 
   const data = (await res.json().catch(() => ({}))) as {
@@ -250,8 +253,11 @@ async function ocrImageBase64(
     throw new Error(data.error || "Sayfa metni çıkarılamadı.");
   }
 
-  const paragraphs = (data.chapters ?? []).flatMap((c) => c.paragraphs);
-  return { title: data.title, author: data.author, paragraphs };
+  return {
+    title: data.title,
+    author: data.author,
+    chapters: data.chapters ?? [],
+  };
 }
 
 /**
@@ -370,36 +376,51 @@ export async function extractPdfBook(
     };
   }
 
-  // Pass 2: Scanned / image-only PDF fallback (render compact JPEGs page-by-page for OCR)
+  // Pass 2: Scanned / image-only PDF fallback (batch up to 5 compact JPEGs per single OCR API call)
   const MAX_OCR_PAGES = 10;
+  const OCR_BATCH_SIZE = 5;
   const pagesToOcr = Math.min(totalPages, MAX_OCR_PAGES);
   const ocrChapters: Chapter[] = [];
   let ocrTitle = metaTitle;
   let ocrAuthor = metaAuthor;
 
-  for (let pageNum = 1; pageNum <= pagesToOcr; pageNum++) {
+  for (let batchStart = 1; batchStart <= pagesToOcr; batchStart += OCR_BATCH_SIZE) {
+    const batchEnd = Math.min(pagesToOcr, batchStart + OCR_BATCH_SIZE - 1);
     onProgress?.(
-      `Taranmış PDF tespit edildi — Sayfa ${pageNum} / ${pagesToOcr} görselden okunuyor...`
-    );
-    const page = await pdf.getPage(pageNum);
-    const jpegBase64 = await renderPdfPageToJpegBase64(page);
-    const result = await ocrImageBase64(
-      jpegBase64,
-      "image/jpeg",
-      `${fallbackTitle}-sayfa-${pageNum}.jpg`
+      `Taranmış PDF tespit edildi — Sayfa ${batchStart}–${batchEnd} / ${pagesToOcr} toplu okunuyor...`
     );
 
-    if (pageNum === 1) {
+    const batchPages: Array<{
+      fileBase64: string;
+      mimeType: string;
+      pageNum: number;
+    }> = [];
+    for (let pageNum = batchStart; pageNum <= batchEnd; pageNum++) {
+      const page = await pdf.getPage(pageNum);
+      const jpegBase64 = await renderPdfPageToJpegBase64(page);
+      batchPages.push({
+        fileBase64: jpegBase64,
+        mimeType: "image/jpeg",
+        pageNum,
+      });
+    }
+
+    const result = await ocrImageBatch(batchPages, `${fallbackTitle}.pdf`);
+
+    if (batchStart === 1) {
       if (!ocrTitle && result.title) ocrTitle = result.title;
       if (!ocrAuthor && result.author) ocrAuthor = result.author;
     }
 
-    if (result.paragraphs.length > 0) {
-      ocrChapters.push({
-        id: `pdf-ocr-${Date.now()}-${pageNum}`,
-        title: `${String(pageNum).padStart(2, "0")}. Sayfa ${pageNum}`,
-        paragraphs: result.paragraphs,
-      });
+    for (let i = 0; i < result.chapters.length; i++) {
+      const ch = result.chapters[i];
+      if (ch.paragraphs.length > 0) {
+        ocrChapters.push({
+          id: `pdf-ocr-${Date.now()}-${batchStart + i}`,
+          title: ch.title,
+          paragraphs: ch.paragraphs,
+        });
+      }
     }
   }
 

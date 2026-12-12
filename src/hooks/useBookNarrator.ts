@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { NARRATION_TONES } from "../data/books";
 import type {
   AudioEngine,
@@ -14,11 +14,23 @@ import {
   segmentByArabicScript,
 } from "../utils/arabicText";
 import {
+  loadCachedAudioBlock,
+  saveCachedAudioBlock,
+} from "../utils/audioCacheStorage";
+import { postAppApi } from "../utils/clientGeminiApi";
+import {
+  buildChapterNarrationChunks,
+  DEFAULT_TTS_CHUNK_SIZE,
+  findChunkForPosition,
+  mapChunkCharOffsetToPosition,
+  mapChunkWordToPosition,
+  type NarrationChunk,
+} from "../utils/textChunker";
+import {
   buildWordTimingsForWav,
-  findWordIndexAtCharOffset,
   findWordIndexAtTime,
-  tokenizeParagraphWords,
   type WordTimingEntry,
+  type WordToken,
 } from "../utils/wordTiming";
 
 interface CachedClip {
@@ -29,7 +41,14 @@ interface CachedClip {
 
 type StudioFetchResult =
   | { kind: "audio"; clip: CachedClip }
-  | { kind: "fallback"; prosody: ProsodyAnalysis | null; notice: string };
+  | {
+      kind: "fallback";
+      prosody: ProsodyAnalysis | null;
+      notice: string;
+      retryAfterSec?: number;
+    };
+
+const MAX_CLIENT_CACHE_CLIPS = 20;
 
 const TR_MALE_VOICE_PATTERN =
   /ahmet|tolga|cem|mehmet|emre|kerem|murat|burak|kemal|mustafa|ali|ömer|omer|hakan|serkan|kaan|eren|arda|yusuf|onur|barış|baris|gökhan|gokhan|mert|sinan|taha|erkek|male|man\b|tr-tr-x-tmf/i;
@@ -54,7 +73,6 @@ function pickMaleBrowserVoice(
   const malePattern =
     langPrefix === "ar" ? AR_MALE_VOICE_PATTERN : TR_MALE_VOICE_PATTERN;
 
-  // 1. Prefer Natural / Online / local explicitly male voices
   const maleMatches = langVoices.filter(
     (v) => malePattern.test(v.name) && !KNOWN_FEMALE_VOICE_PATTERN.test(v.name)
   );
@@ -65,7 +83,6 @@ function pickMaleBrowserVoice(
     return { voice: naturalMale, isNativeMale: true };
   }
 
-  // 2. Otherwise pick any voice in that language that is NOT a known female voice
   const nonFemale = langVoices.find(
     (v) => !KNOWN_FEMALE_VOICE_PATTERN.test(v.name)
   );
@@ -73,7 +90,6 @@ function pickMaleBrowserVoice(
     return { voice: nonFemale, isNativeMale: false };
   }
 
-  // 3. Only female voices installed on OS — return first and apply deep male pitch shift
   return { voice: langVoices[0], isNativeMale: false };
 }
 
@@ -96,6 +112,57 @@ function getLoadedBrowserVoices(): Promise<SpeechSynthesisVoice[]> {
     window.speechSynthesis.addEventListener("voiceschanged", finish);
     window.setTimeout(finish, 350);
   });
+}
+
+function computeWavDurationSec(bytes: Uint8Array<ArrayBuffer>): number {
+  if (bytes.byteLength <= 44) return 0;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const sampleRate = view.getUint32(24, true) || 24000;
+  return (bytes.byteLength - 44) / (sampleRate * 2);
+}
+
+async function loadSeekAndPlayAudio(
+  audio: HTMLAudioElement,
+  url: string,
+  startSec: number,
+  speed: number,
+  isStillValid: () => boolean
+): Promise<void> {
+  audio.src = url;
+  audio.playbackRate = speed;
+
+  if (startSec > 0.05) {
+    if (audio.readyState < 1) {
+      await new Promise<void>((resolve) => {
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          audio.removeEventListener("loadedmetadata", finish);
+          audio.removeEventListener("error", finish);
+          resolve();
+        };
+        audio.addEventListener("loadedmetadata", finish, { once: true });
+        audio.addEventListener("error", finish, { once: true });
+        window.setTimeout(finish, 1200);
+      });
+    }
+    if (!isStillValid()) return;
+    try {
+      const clamped =
+        Number.isFinite(audio.duration) && audio.duration > 0
+          ? Math.min(Math.max(0, startSec), Math.max(0, audio.duration - 0.1))
+          : Math.max(0, startSec);
+      audio.currentTime = clamped;
+    } catch {
+      // Ignore if media isn't seekable yet
+    }
+  } else {
+    audio.currentTime = 0;
+  }
+
+  if (!isStillValid()) return;
+  await audio.play();
 }
 
 interface UseBookNarratorArgs {
@@ -150,9 +217,38 @@ export function useBookNarrator({
   const activeTimingsRef = useRef<WordTimingEntry[]>([]);
   const activeWordRef = useRef<number>(-1);
   const activePlaybackModeRef = useRef<"studio" | "browser">(engine);
+  const loadedChunkRef = useRef<{
+    bookId: string;
+    cacheKey: string;
+    chunk: NarrationChunk;
+    durationSec: number;
+  } | null>(null);
+  const currentPositionRef = useRef<{
+    chapterIndex: number;
+    paragraphIndex: number;
+  }>({ chapterIndex, paragraphIndex });
+  const onPositionChangeRef = useRef(onPositionChange);
+  const studioQuotaPausedUntilRef = useRef<number>(0);
   const playRequestIdRef = useRef(0);
   const isPlayingRef = useRef(false);
   const sleepModeRef = useRef<SleepTimerMode>(sleepTimerMode);
+
+  // Precompute 3500-character narration blocks for every chapter in the active book
+  const bookChunks = useMemo(
+    () =>
+      book.chapters.map((chapter, cIdx) =>
+        buildChapterNarrationChunks(chapter, cIdx, DEFAULT_TTS_CHUNK_SIZE)
+      ),
+    [book]
+  );
+
+  useEffect(() => {
+    onPositionChangeRef.current = onPositionChange;
+  }, [onPositionChange]);
+
+  useEffect(() => {
+    currentPositionRef.current = { chapterIndex, paragraphIndex };
+  }, [chapterIndex, paragraphIndex]);
 
   useEffect(() => {
     sleepModeRef.current = sleepTimerMode;
@@ -161,6 +257,13 @@ export function useBookNarrator({
   useEffect(() => {
     isPlayingRef.current = isPlaying;
   }, [isPlaying]);
+
+  // Clear loaded chunk reference when switching books
+  useEffect(() => {
+    if (loadedChunkRef.current && loadedChunkRef.current.bookId !== book.id) {
+      loadedChunkRef.current = null;
+    }
+  }, [book.id]);
 
   // Setup persistent Audio element once
   useEffect(() => {
@@ -178,7 +281,6 @@ export function useBookNarrator({
     audio.addEventListener("timeupdate", onTimeUpdate);
     audio.addEventListener("loadedmetadata", onLoadedMetadata);
 
-    // Warm up browser speech synthesis voice list early so male voices are ready immediately
     if (typeof window !== "undefined" && "speechSynthesis" in window) {
       window.speechSynthesis.getVoices();
     }
@@ -214,32 +316,55 @@ export function useBookNarrator({
     setSleepRemainingSec(totalSeconds);
   }, [sleepTimerMode]);
 
-  // 60fps word-by-word sync loop for Studio WAV playback
+  const syncPositionFromChunkTime = useCallback((timeSec: number) => {
+    const loaded = loadedChunkRef.current;
+    const timings = activeTimingsRef.current;
+    if (!loaded || timings.length === 0) return;
+
+    const chunkWordIdx = findWordIndexAtTime(timings, timeSec);
+    const mapped = mapChunkWordToPosition(loaded.chunk, chunkWordIdx);
+
+    if (
+      mapped.paragraphIndex !== currentPositionRef.current.paragraphIndex ||
+      loaded.chunk.chapterIndex !== currentPositionRef.current.chapterIndex
+    ) {
+      currentPositionRef.current = {
+        chapterIndex: loaded.chunk.chapterIndex,
+        paragraphIndex: mapped.paragraphIndex,
+      };
+      onPositionChangeRef.current(
+        loaded.chunk.chapterIndex,
+        mapped.paragraphIndex
+      );
+    }
+
+    if (mapped.wordIndex !== activeWordRef.current) {
+      activeWordRef.current = mapped.wordIndex;
+      setActiveWordIndex(mapped.wordIndex);
+    }
+  }, []);
+
+  // 60fps word-by-word & paragraph sync loop across the active 3500-char Studio WAV block
   useEffect(() => {
     if (!isPlaying) return;
 
     let rafId = 0;
     const tick = () => {
       const audio = audioRef.current;
-      const timings = activeTimingsRef.current;
       if (
         activePlaybackModeRef.current === "studio" &&
         audio &&
-        timings.length > 0 &&
-        !audio.paused
+        !audio.paused &&
+        activeTimingsRef.current.length > 0
       ) {
-        const nextWord = findWordIndexAtTime(timings, audio.currentTime);
-        if (nextWord !== activeWordRef.current) {
-          activeWordRef.current = nextWord;
-          setActiveWordIndex(nextWord);
-        }
+        syncPositionFromChunkTime(audio.currentTime);
       }
       rafId = window.requestAnimationFrame(tick);
     };
 
     rafId = window.requestAnimationFrame(tick);
     return () => window.cancelAnimationFrame(rafId);
-  }, [isPlaying]);
+  }, [isPlaying, syncPositionFromChunkTime]);
 
   const stopPlayback = useCallback(() => {
     playRequestIdRef.current += 1;
@@ -283,19 +408,44 @@ export function useBookNarrator({
     );
   }, []);
 
-  const getPreviousParagraphContext = useCallback(
-    (cIdx: number, pIdx: number): string => {
-      if (pIdx > 0) {
-        return book.chapters[cIdx]?.paragraphs[pIdx - 1] ?? "";
-      }
-      if (cIdx > 0) {
-        const prevCh = book.chapters[cIdx - 1];
-        return prevCh?.paragraphs[prevCh.paragraphs.length - 1] ?? "";
-      }
-      return "";
-    },
-    [book]
+  const buildClipCacheKey = useCallback(
+    (
+      text: string,
+      vId: VoiceId,
+      tId: ToneId,
+      isArabicAware: boolean,
+      isEmotionalProsody: boolean
+    ) =>
+      `${vId}|${tId}|${isArabicAware ? "ar1" : "ar0"}|${
+        isEmotionalProsody ? "em1" : "em0"
+      }|${text}`,
+    []
   );
+
+  const getCachedClip = useCallback((key: string): CachedClip | undefined => {
+    const hit = cacheRef.current.get(key);
+    if (!hit) return undefined;
+    // Refresh LRU order
+    cacheRef.current.delete(key);
+    cacheRef.current.set(key, hit);
+    return hit;
+  }, []);
+
+  const setCachedClip = useCallback((key: string, clip: CachedClip): void => {
+    if (cacheRef.current.has(key)) {
+      cacheRef.current.delete(key);
+    } else if (cacheRef.current.size >= MAX_CLIENT_CACHE_CLIPS) {
+      const activeSrc = audioRef.current?.src ?? "";
+      for (const [oldKey, oldClip] of cacheRef.current.entries()) {
+        if (oldClip.url !== activeSrc) {
+          URL.revokeObjectURL(oldClip.url);
+          cacheRef.current.delete(oldKey);
+          break;
+        }
+      }
+    }
+    cacheRef.current.set(key, clip);
+  }, []);
 
   const fetchStudioClip = useCallback(
     async (
@@ -303,49 +453,70 @@ export function useBookNarrator({
       vId: VoiceId,
       tId: ToneId,
       isArabicAware: boolean,
-      isEmotionalProsody: boolean,
-      prevContext: string,
-      chapterTitle: string
+      isEmotionalProsody: boolean
     ): Promise<StudioFetchResult> => {
-      const cacheKey = `${vId}|${tId}|${isArabicAware ? "ar1" : "ar0"}|${
-        isEmotionalProsody ? "em1" : "em0"
-      }|${text}`;
-      const existing = cacheRef.current.get(cacheKey);
+      const cacheKey = buildClipCacheKey(
+        text,
+        vId,
+        tId,
+        isArabicAware,
+        isEmotionalProsody
+      );
+      const existing = getCachedClip(cacheKey);
       if (existing) return { kind: "audio", clip: existing };
 
       const inflight = inflightRef.current.get(cacheKey);
       if (inflight) return inflight;
 
       const promise: Promise<StudioFetchResult> = (async () => {
-        const response = await fetch("/api/tts", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            text,
-            voiceName: vId,
-            style: getToneStyle(tId),
-            arabicAware: isArabicAware,
-            emotionalProsody: isEmotionalProsody,
-            prevContext: isEmotionalProsody ? prevContext : "",
-            chapterTitle: isEmotionalProsody ? chapterTitle : "",
-          }),
+        // Tier 2: Check persistent IndexedDB cache before ever calling the Gemini API
+        const persisted = await loadCachedAudioBlock(cacheKey);
+        if (persisted) {
+          const blob = new Blob([persisted.bytes], { type: "audio/wav" });
+          const url = URL.createObjectURL(blob);
+          const clip: CachedClip = {
+            url,
+            bytes: persisted.bytes,
+            prosody: persisted.prosody,
+          };
+          setCachedClip(cacheKey, clip);
+          return { kind: "audio" as const, clip };
+        }
+
+        const response = await postAppApi("/api/tts", {
+          text,
+          voiceName: vId,
+          style: getToneStyle(tId),
+          arabicAware: isArabicAware,
+          emotionalProsody: isEmotionalProsody,
         });
 
         const data = (await response.json().catch(() => ({}))) as {
           audioBase64?: string | null;
           prosody?: ProsodyAnalysis | null;
           fallbackToBrowser?: boolean;
+          retryAfterSec?: number;
           notice?: string;
           error?: string;
         };
 
-        if (response.ok && data.fallbackToBrowser) {
+        const isQuotaResponse =
+          (response.ok && data.fallbackToBrowser) ||
+          response.status === 429 ||
+          /429|too many requests|quota|resource_exhausted/i.test(
+            data.error || ""
+          );
+
+        if (isQuotaResponse) {
+          const pauseSec = Math.min(data.retryAfterSec ?? 90, 180);
+          studioQuotaPausedUntilRef.current = Date.now() + pauseSec * 1000;
           return {
             kind: "fallback" as const,
             prosody: data.prosody ?? null,
+            retryAfterSec: data.retryAfterSec,
             notice:
               data.notice ||
-              "Stüdyo Sesi ücretsiz kullanım kotasına ulaştı; duygusal tonlama korunarak Tarayıcı Sesi ile devam ediliyor.",
+              "Gemini API kullanım kotası dolduğu için ücretsiz Tarayıcı Sesi ile kesintisiz devam ediliyor.",
           };
         }
 
@@ -355,6 +526,7 @@ export function useBookNarrator({
           );
         }
 
+        studioQuotaPausedUntilRef.current = 0;
         const bytes = base64ToUint8Array(data.audioBase64);
         const blob = new Blob([bytes], { type: "audio/wav" });
         const url = URL.createObjectURL(blob);
@@ -363,7 +535,8 @@ export function useBookNarrator({
           bytes,
           prosody: data.prosody ?? null,
         };
-        cacheRef.current.set(cacheKey, clip);
+        setCachedClip(cacheKey, clip);
+        void saveCachedAudioBlock(cacheKey, bytes, clip.prosody);
         return { kind: "audio" as const, clip };
       })();
 
@@ -374,11 +547,81 @@ export function useBookNarrator({
         inflightRef.current.delete(cacheKey);
       }
     },
-    [getToneStyle]
+    [buildClipCacheKey, getCachedClip, getToneStyle, setCachedClip]
   );
 
-  const getNextCoordinates = useCallback(
-    (cIdx: number, pIdx: number): { cIdx: number; pIdx: number; crossedChapter: boolean } | null => {
+  const getNextChunkTarget = useCallback(
+    (
+      cIdx: number,
+      chunkIdx: number
+    ): { cIdx: number; chunkIdx: number; crossedChapter: boolean } | null => {
+      const currentChapterChunks = bookChunks[cIdx] ?? [];
+      if (chunkIdx + 1 < currentChapterChunks.length) {
+        return { cIdx, chunkIdx: chunkIdx + 1, crossedChapter: false };
+      }
+      for (let nextC = cIdx + 1; nextC < bookChunks.length; nextC++) {
+        if ((bookChunks[nextC]?.length ?? 0) > 0) {
+          return { cIdx: nextC, chunkIdx: 0, crossedChapter: true };
+        }
+      }
+      return null;
+    },
+    [bookChunks]
+  );
+
+  // Pre-fetch strictly the single next 3500-char block in the background for gapless playback
+  const prefetchNextChunk = useCallback(
+    (cIdx: number, chunkIdx: number) => {
+      if (engine !== "studio") return;
+      if (Date.now() < studioQuotaPausedUntilRef.current) return;
+
+      const next = getNextChunkTarget(cIdx, chunkIdx);
+      if (!next) return;
+      if (next.crossedChapter && sleepModeRef.current === "chapter") return;
+
+      const nextChapterChunks = bookChunks[next.cIdx] ?? [];
+      const nextChunk = nextChapterChunks[next.chunkIdx];
+      if (!nextChunk) return;
+
+      const cacheKey = buildClipCacheKey(
+        nextChunk.text,
+        voiceId,
+        toneId,
+        arabicAware,
+        emotionalProsody
+      );
+      if (cacheRef.current.has(cacheKey) || inflightRef.current.has(cacheKey)) {
+        return;
+      }
+
+      void fetchStudioClip(
+        nextChunk.text,
+        voiceId,
+        toneId,
+        arabicAware,
+        emotionalProsody
+      ).catch(() => {
+        // Silent background pre-fetch failure; active playback is never interrupted
+      });
+    },
+    [
+      arabicAware,
+      bookChunks,
+      buildClipCacheKey,
+      emotionalProsody,
+      engine,
+      fetchStudioClip,
+      getNextChunkTarget,
+      toneId,
+      voiceId,
+    ]
+  );
+
+  const getNextParagraphCoordinates = useCallback(
+    (
+      cIdx: number,
+      pIdx: number
+    ): { cIdx: number; pIdx: number; crossedChapter: boolean } | null => {
       const currentChapter = book.chapters[cIdx];
       if (!currentChapter) return null;
       if (pIdx + 1 < currentChapter.paragraphs.length) {
@@ -392,20 +635,102 @@ export function useBookNarrator({
     [book]
   );
 
-  const playSegment = useCallback(
-    async (targetChapter: number, targetParagraph: number) => {
+  const playPosition = useCallback(
+    async (
+      targetChapter: number,
+      targetParagraph: number,
+      targetWordIndex = 0
+    ) => {
       const chapter = book.chapters[targetChapter];
-      const text = chapter?.paragraphs[targetParagraph];
-      if (!text) {
+      const chapterChunks = bookChunks[targetChapter] ?? [];
+      if (!chapter || chapterChunks.length === 0) {
         stopPlayback();
         return;
       }
 
+      const located = findChunkForPosition(
+        chapterChunks,
+        targetParagraph,
+        targetWordIndex
+      );
+      if (!located) {
+        stopPlayback();
+        return;
+      }
+
+      const { chunk, span } = located;
+      const desiredLocalWordOffset = Math.max(
+        0,
+        Math.min(
+          Math.max(0, span.wordCount - 1),
+          targetWordIndex - span.paragraphWordStart
+        )
+      );
+      const desiredChunkWordIdx = span.chunkWordStart + desiredLocalWordOffset;
+      const targetAbsoluteWordIdx =
+        span.paragraphWordStart + desiredLocalWordOffset;
+
+      const cacheKey = buildClipCacheKey(
+        chunk.text,
+        voiceId,
+        toneId,
+        arabicAware,
+        emotionalProsody
+      );
+
+      // Fast path: if this exact 3500-char block is already loaded in Studio audio, seek directly with zero reload
+      if (
+        engine === "studio" &&
+        activePlaybackModeRef.current === "studio" &&
+        loadedChunkRef.current &&
+        loadedChunkRef.current.bookId === book.id &&
+        loadedChunkRef.current.cacheKey === cacheKey &&
+        audioRef.current &&
+        audioRef.current.src &&
+        activeTimingsRef.current.length > 0
+      ) {
+        const audio = audioRef.current;
+        const timingEntry =
+          activeTimingsRef.current.find(
+            (t) => t.wordIndex === desiredChunkWordIdx
+          ) ?? activeTimingsRef.current[0];
+        const targetSec = timingEntry ? timingEntry.startSec : 0;
+
+        setErrorMessage(null);
+        currentPositionRef.current = {
+          chapterIndex: targetChapter,
+          paragraphIndex: span.paragraphIndex,
+        };
+        onPositionChange(targetChapter, span.paragraphIndex);
+        activeWordRef.current = targetAbsoluteWordIdx;
+        setActiveWordIndex(targetAbsoluteWordIdx);
+        audio.currentTime = targetSec;
+        setCurrentTime(targetSec);
+        audio.playbackRate = speed;
+
+        if (audio.paused) {
+          try {
+            await audio.play();
+          } catch {
+            // Fall through to full load below if direct resume failed
+          }
+        }
+        if (!audio.paused) {
+          setIsPlaying(true);
+          setIsLoadingAudio(false);
+          prefetchNextChunk(targetChapter, chunk.chunkIndex);
+          return;
+        }
+      }
+
       const reqId = ++playRequestIdRef.current;
       setErrorMessage(null);
-      onPositionChange(targetChapter, targetParagraph);
+      currentPositionRef.current = {
+        chapterIndex: targetChapter,
+        paragraphIndex: span.paragraphIndex,
+      };
+      onPositionChange(targetChapter, span.paragraphIndex);
 
-      // Cancel any ongoing audio from either engine
       if (audioRef.current) {
         audioRef.current.pause();
         audioRef.current.onended = null;
@@ -414,9 +739,9 @@ export function useBookNarrator({
         window.speechSynthesis.cancel();
       }
 
-      const handleSegmentEnded = () => {
+      const handleChunkEnded = () => {
         if (playRequestIdRef.current !== reqId) return;
-        const next = getNextCoordinates(targetChapter, targetParagraph);
+        const next = getNextChunkTarget(chunk.chapterIndex, chunk.chunkIndex);
         if (!next) {
           setIsPlaying(false);
           return;
@@ -426,7 +751,12 @@ export function useBookNarrator({
           onSleepTimerExpire();
           return;
         }
-        void playSegment(next.cIdx, next.pIdx);
+        const nextChunk = bookChunks[next.cIdx]?.[next.chunkIdx];
+        if (!nextChunk) {
+          setIsPlaying(false);
+          return;
+        }
+        void playPosition(next.cIdx, nextChunk.startParagraphIndex, 0);
       };
 
       const speakWithBrowserEngine = async (
@@ -445,92 +775,67 @@ export function useBookNarrator({
         if (playRequestIdRef.current !== reqId) return;
 
         activePlaybackModeRef.current = "browser";
+        loadedChunkRef.current = null;
         setIsLoadingAudio(false);
         setIsPlaying(true);
         setCurrentTime(0);
-        // Approximate duration for visual progress bar
-        const approxWords = text.split(/\s+/).length;
+
+        // Slice the 3500-char block starting from the requested paragraph's offset
+        const sliceStartOffset = span.chunkCharStart;
+        const spokenText = chunk.text.slice(sliceStartOffset);
+        const approxWords = spokenText.split(/\s+/).filter(Boolean).length;
         const estSec = Math.max(2, approxWords / 2.2 / speed);
         setDuration(estSec);
 
         const trPick = pickMaleBrowserVoice(voices, "tr");
         const arPick = pickMaleBrowserVoice(voices, "ar");
 
-        const isArabicParagraph = isPredominantlyArabic(text);
+        const isArabicBlock = isPredominantlyArabic(spokenText);
+        // Speak the 3500-char block continuously (only splitting on Arabic/Turkish script switches)
         const rawSegments =
-          arabicAware || isArabicParagraph
-            ? segmentByArabicScript(text)
-            : [{ text, isArabic: false }];
+          arabicAware || isArabicBlock
+            ? segmentByArabicScript(spokenText)
+            : [{ text: spokenText, isArabic: false }];
 
-        const tokens = tokenizeParagraphWords(text);
-        const fallbackTimings = buildWordTimingsForWav(text, null, estSec);
-        activeTimingsRef.current = fallbackTimings;
-        activeWordRef.current = 0;
-        setActiveWordIndex(0);
-
-        // Build character offsets for each non-empty script & sentence segment so punctuation prosody & onboundary align
         const segmentsWithOffset: Array<{
           text: string;
           isArabic: boolean;
-          charOffset: number;
-          punctuationKind: "normal" | "question" | "exclamation" | "ellipsis";
+          chunkCharOffset: number;
         }> = [];
-        let runningOffset = 0;
+        let runningOffset = sliceStartOffset;
         for (const seg of rawSegments) {
-          if (emotionalProsody) {
-            const sentenceMatches = seg.text.matchAll(
-              /[^.!?؟…]+(?:[.!?؟…]+["”’'»﴾)\]]*)?/g
-            );
-            for (const m of sentenceMatches) {
-              const part = m[0];
-              const matchIndex = m.index ?? 0;
-              const leadingSpaces = part.match(/^\s*/)?.[0].length ?? 0;
-              const trimmed = part.trim();
-              if (!trimmed) continue;
-              let punctuationKind:
-                | "normal"
-                | "question"
-                | "exclamation"
-                | "ellipsis" = "normal";
-              if (/(?:\.{3}|…)["”’'»﴾)\]]*$/.test(trimmed)) {
-                punctuationKind = "ellipsis";
-              } else if (/[?؟]["”’'»﴾)\]]*$/.test(trimmed)) {
-                punctuationKind = "question";
-              } else if (/!["”’'»﴾)\]]*$/.test(trimmed)) {
-                punctuationKind = "exclamation";
-              }
-              segmentsWithOffset.push({
-                text: trimmed,
-                isArabic: seg.isArabic,
-                charOffset: runningOffset + matchIndex + leadingSpaces,
-                punctuationKind,
-              });
-            }
-          } else {
-            const leadingSpaces = seg.text.match(/^\s*/)?.[0].length ?? 0;
-            const trimmed = seg.text.trim();
-            if (trimmed.length > 0) {
-              segmentsWithOffset.push({
-                text: trimmed,
-                isArabic: seg.isArabic,
-                charOffset: runningOffset + leadingSpaces,
-                punctuationKind: "normal",
-              });
-            }
+          const leadingSpaces = seg.text.match(/^\s*/)?.[0].length ?? 0;
+          const trimmed = seg.text.trim();
+          if (trimmed.length > 0) {
+            segmentsWithOffset.push({
+              text: trimmed,
+              isArabic: seg.isArabic,
+              chunkCharOffset: runningOffset + leadingSpaces,
+            });
           }
           runningOffset += seg.text.length;
         }
 
-        // Compute emotion-level rate & pitch adjustments from serverProsody (if available)
+        const fallbackTimings = buildWordTimingsForWav(spokenText, null, estSec);
+        const spanTokensCache = new Map<number, WordToken[]>();
+        activeTimingsRef.current = fallbackTimings;
+        activeWordRef.current = targetAbsoluteWordIdx;
+        setActiveWordIndex(targetAbsoluteWordIdx);
+
+        // Emotion-level rate & pitch tuning for the 3500-char block
         let moodRateFactor = 1.0;
         let moodPitchDelta = 0.0;
         if (emotionalProsody && serverProsody) {
           setActiveProsody(serverProsody);
           const label = serverProsody.emotionLabel.toLowerCase();
-          if (/(hüzün|pişman|keder|melankol|düşünce|ağır|içli|yalnız)/.test(label)) {
+          if (
+            /(hüzün|pişman|keder|melankol|düşünce|ağır|içli|yalnız)/.test(label)
+          ) {
             moodRateFactor = 0.93;
             moodPitchDelta = -0.04;
-          } else if (/(gergin|dramatik|öfke|heyecan|coşku|korku|telaş)/.test(label)) {
+          } else if (
+            /(gergin|dramatik|öfke|heyecan|coşku|korku|telaş)/.test(label)
+          ) {
             moodRateFactor = 1.04;
             moodPitchDelta = 0.05;
           } else if (/(sıcak|huzur|sevinç|şefkat|özlem)/.test(label)) {
@@ -539,17 +844,19 @@ export function useBookNarrator({
           }
         } else if (emotionalProsody) {
           const browserCues: string[] = [];
-          if (/!/.test(text)) browserCues.push("Ünlem vurgusu");
-          if (/[?؟]/.test(text)) browserCues.push("Soru tonlaması");
-          if (/(?:\.{3}|…)/.test(text)) browserCues.push("Üç nokta duraksaması");
+          if (/!/.test(spokenText)) browserCues.push("Ünlem vurgusu");
+          if (/[?؟]/.test(spokenText)) browserCues.push("Soru tonlaması");
+          if (/(?:\.{3}|…)/.test(spokenText)) {
+            browserCues.push("Üç nokta duraksaması");
+          }
           setActiveProsody({
-            emotionLabel: isArabicParagraph
+            emotionLabel: isArabicBlock
               ? "Fasih Arapça Tonlama"
-              : "Noktalama Duyarlı Okuma",
-            intensity: /!/.test(text) ? "güçlü" : "dengeli",
-            pacingCue: /(?:\.{3}|…)/.test(text)
+              : "Blok Akışlı Okuma",
+            intensity: /!/.test(spokenText) ? "güçlü" : "dengeli",
+            pacingCue: /(?:\.{3}|…)/.test(spokenText)
               ? "Duraksamalı akış"
-              : "Doğal cümle ritmi",
+              : "Doğal edebi ritim",
             punctuationCues: browserCues,
           });
         } else {
@@ -566,10 +873,24 @@ export function useBookNarrator({
           const elapsed = (performance.now() - startTime) / 1000;
           setCurrentTime(Math.min(estSec, elapsed));
           if (!nativeBoundaryReceived && elapsed > 0.35) {
-            const estWord = findWordIndexAtTime(fallbackTimings, elapsed);
-            if (estWord !== activeWordRef.current) {
-              activeWordRef.current = estWord;
-              setActiveWordIndex(estWord);
+            const relWordIdx = findWordIndexAtTime(fallbackTimings, elapsed);
+            const mapped = mapChunkWordToPosition(
+              chunk,
+              span.chunkWordStart + relWordIdx
+            );
+            if (mapped.paragraphIndex !== currentPositionRef.current.paragraphIndex) {
+              currentPositionRef.current = {
+                chapterIndex: chunk.chapterIndex,
+                paragraphIndex: mapped.paragraphIndex,
+              };
+              onPositionChangeRef.current(
+                chunk.chapterIndex,
+                mapped.paragraphIndex
+              );
+            }
+            if (mapped.wordIndex !== activeWordRef.current) {
+              activeWordRef.current = mapped.wordIndex;
+              setActiveWordIndex(mapped.wordIndex);
             }
           }
         }, 90);
@@ -584,36 +905,20 @@ export function useBookNarrator({
             window.clearInterval(progressTimer);
             activeWordRef.current = -1;
             setActiveWordIndex(-1);
-            handleSegmentEnded();
+            handleChunkEnded();
             return;
           }
 
           const utterance = new SpeechSynthesisUtterance(seg.text);
-          let segRate = Math.min(2.0, Math.max(0.65, speed * moodRateFactor));
           const activePick = seg.isArabic ? arPick : trPick;
-          // Native male voices sound best around 0.94; non-male/female OS fallback voices are deeply pitched down into male baritone range
-          let basePitch =
+          const basePitch =
             (activePick.isNativeMale ? 0.94 : 0.62) + moodPitchDelta * 0.7;
 
-          if (emotionalProsody) {
-            if (seg.punctuationKind === "exclamation") {
-              segRate = Math.min(2.0, segRate * 1.04);
-              basePitch += activePick.isNativeMale ? 0.05 : 0.04;
-            } else if (seg.punctuationKind === "question") {
-              segRate = Math.max(0.65, segRate * 0.96);
-              basePitch += activePick.isNativeMale ? 0.04 : 0.03;
-            } else if (seg.punctuationKind === "ellipsis") {
-              segRate = Math.max(0.65, segRate * 0.9);
-              basePitch -= 0.03;
-            }
-          }
-
-          utterance.rate = segRate;
+          utterance.rate = Math.min(2.0, Math.max(0.65, speed * moodRateFactor));
           utterance.lang = seg.isArabic ? "ar-SA" : "tr-TR";
           if (activePick.voice) {
             utterance.voice = activePick.voice;
           }
-          // Strictly clamp pitch so fallback voices stay firmly in deep male register and native male voices never sound shrill
           utterance.pitch = activePick.isNativeMale
             ? Math.min(1.02, Math.max(0.84, basePitch))
             : Math.min(0.7, Math.max(0.54, basePitch));
@@ -622,33 +927,36 @@ export function useBookNarrator({
             if (playRequestIdRef.current !== reqId) return;
             if (typeof ev.charIndex === "number") {
               nativeBoundaryReceived = true;
-              const wordIdx = findWordIndexAtCharOffset(
-                tokens,
-                seg.charOffset + ev.charIndex
+              const mapped = mapChunkCharOffsetToPosition(
+                chunk,
+                seg.chunkCharOffset + ev.charIndex,
+                spanTokensCache
               );
-              if (wordIdx !== activeWordRef.current) {
-                activeWordRef.current = wordIdx;
-                setActiveWordIndex(wordIdx);
+              if (
+                mapped.paragraphIndex !==
+                currentPositionRef.current.paragraphIndex
+              ) {
+                currentPositionRef.current = {
+                  chapterIndex: chunk.chapterIndex,
+                  paragraphIndex: mapped.paragraphIndex,
+                };
+                onPositionChangeRef.current(
+                  chunk.chapterIndex,
+                  mapped.paragraphIndex
+                );
+              }
+              if (mapped.wordIndex !== activeWordRef.current) {
+                activeWordRef.current = mapped.wordIndex;
+                setActiveWordIndex(mapped.wordIndex);
               }
             }
           };
 
           utterance.onend = () => {
             if (playRequestIdRef.current !== reqId) return;
-            const pauseMs =
-              emotionalProsody && seg.punctuationKind === "ellipsis"
-                ? 420
-                : emotionalProsody &&
-                  (seg.punctuationKind === "question" ||
-                    seg.punctuationKind === "exclamation")
-                ? 240
-                : 0;
-            if (pauseMs > 0 && idx + 1 < segmentsWithOffset.length) {
-              window.setTimeout(() => speakSegmentAt(idx + 1), pauseMs);
-            } else {
-              speakSegmentAt(idx + 1);
-            }
+            speakSegmentAt(idx + 1);
           };
+
           utterance.onerror = (ev) => {
             window.clearInterval(progressTimer);
             if (ev.error === "canceled" || ev.error === "interrupted") return;
@@ -672,28 +980,23 @@ export function useBookNarrator({
         return;
       }
 
-      // Studio TTS Engine (Gemini 3.8 TTS + Context & Punctuation Emotional Prosody)
-      setIsLoadingAudio(true);
+      // Studio TTS Engine: 3500-char block playback + background pre-fetching of the next block
+      const alreadyCached = Boolean(getCachedClip(cacheKey));
+      setIsLoadingAudio(!alreadyCached);
       setIsPlaying(true);
       setCurrentTime(0);
       setDuration(0);
       activeTimingsRef.current = [];
-      activeWordRef.current = 0;
-      setActiveWordIndex(0);
+      activeWordRef.current = targetAbsoluteWordIdx;
+      setActiveWordIndex(targetAbsoluteWordIdx);
 
       try {
-        const prevContext = getPreviousParagraphContext(
-          targetChapter,
-          targetParagraph
-        );
         const result = await fetchStudioClip(
-          text,
+          chunk.text,
           voiceId,
           toneId,
           arabicAware,
-          emotionalProsody,
-          prevContext,
-          chapter.title
+          emotionalProsody
         );
         if (playRequestIdRef.current !== reqId) return;
 
@@ -711,60 +1014,78 @@ export function useBookNarrator({
         const audio = audioRef.current;
         if (!audio) return;
 
-        // Compute exact WAV duration immediately from 44-byte RIFF header + PCM bytes
-        let wavDurSec = 0;
-        if (clip.bytes.byteLength > 44) {
-          const view = new DataView(
-            clip.bytes.buffer,
-            clip.bytes.byteOffset,
-            clip.bytes.byteLength
-          );
-          const sampleRate = view.getUint32(24, true) || 24000;
-          wavDurSec = (clip.bytes.byteLength - 44) / (sampleRate * 2);
+        const wavDurSec = computeWavDurationSec(clip.bytes);
+        const timings = buildWordTimingsForWav(chunk.text, clip.bytes, wavDurSec);
+        activeTimingsRef.current = timings;
+        loadedChunkRef.current = {
+          bookId: book.id,
+          cacheKey,
+          chunk,
+          durationSec: wavDurSec,
+        };
+
+        let startSec = 0;
+        if (desiredChunkWordIdx > 0 && timings.length > 0) {
+          const entry = timings.find((t) => t.wordIndex === desiredChunkWordIdx);
+          if (entry) {
+            startSec = entry.startSec;
+          }
         }
 
-        activeTimingsRef.current = buildWordTimingsForWav(
-          text,
-          clip.bytes,
-          wavDurSec
-        );
-        activeWordRef.current = 0;
-        setActiveWordIndex(0);
+        setDuration(wavDurSec);
+        setCurrentTime(startSec);
+        activeWordRef.current = targetAbsoluteWordIdx;
+        setActiveWordIndex(targetAbsoluteWordIdx);
 
-        audio.src = clip.url;
-        audio.playbackRate = speed;
-        audio.currentTime = 0;
         audio.onended = () => {
           activeWordRef.current = -1;
           setActiveWordIndex(-1);
-          handleSegmentEnded();
+          handleChunkEnded();
         };
 
+        // Immediately pre-fetch strictly the next single 3500-char block while this block plays
+        prefetchNextChunk(targetChapter, chunk.chunkIndex);
+
         setIsLoadingAudio(false);
-        await audio.play();
+        await loadSeekAndPlayAudio(
+          audio,
+          clip.url,
+          startSec,
+          speed,
+          () => playRequestIdRef.current === reqId
+        );
       } catch (err) {
         if (playRequestIdRef.current !== reqId) return;
+        const msg = err instanceof Error ? err.message : "";
+        if (/429|too many requests|quota|resource_exhausted/i.test(msg)) {
+          setFallbackNotice(
+            "Gemini API kullanım kotası dolduğu için ücretsiz Tarayıcı Sesi ile kesintisiz devam ediliyor."
+          );
+          await speakWithBrowserEngine(null);
+          return;
+        }
         setIsLoadingAudio(false);
         setIsPlaying(false);
         activeWordRef.current = -1;
         setActiveWordIndex(-1);
         setErrorMessage(
-          err instanceof Error
-            ? err.message
-            : "Seslendirme sırasında beklenmeyen bir hata oluştu."
+          msg || "Seslendirme sırasında beklenmeyen bir hata oluştu."
         );
       }
     },
     [
       arabicAware,
       book,
+      bookChunks,
+      buildClipCacheKey,
       emotionalProsody,
       engine,
       fetchStudioClip,
-      getNextCoordinates,
-      getPreviousParagraphContext,
+      getCachedClip,
+      getNextChunkTarget,
       onPositionChange,
       onSleepTimerExpire,
+      prefetchNextChunk,
       speed,
       stopPlayback,
       toneId,
@@ -787,10 +1108,16 @@ export function useBookNarrator({
       return;
     }
 
-    // Resume paused studio audio if same paragraph is already loaded
+    // Resume paused studio audio seamlessly if the loaded 3500-char block covers the current paragraph
+    const loaded = loadedChunkRef.current;
     if (
       activePlaybackModeRef.current === "studio" &&
       engine === "studio" &&
+      loaded &&
+      loaded.bookId === book.id &&
+      loaded.chunk.chapterIndex === chapterIndex &&
+      paragraphIndex >= loaded.chunk.startParagraphIndex &&
+      paragraphIndex <= loaded.chunk.endParagraphIndex &&
       audioRef.current &&
       audioRef.current.src &&
       audioRef.current.currentTime > 0 &&
@@ -799,18 +1126,23 @@ export function useBookNarrator({
       audioRef.current.playbackRate = speed;
       audioRef.current
         .play()
-        .then(() => setIsPlaying(true))
-        .catch(() => void playSegment(chapterIndex, paragraphIndex));
+        .then(() => {
+          setIsPlaying(true);
+          prefetchNextChunk(loaded.chunk.chapterIndex, loaded.chunk.chunkIndex);
+        })
+        .catch(() => void playPosition(chapterIndex, paragraphIndex, 0));
       return;
     }
 
-    void playSegment(chapterIndex, paragraphIndex);
+    void playPosition(chapterIndex, paragraphIndex, 0);
   }, [
+    book.id,
     chapterIndex,
     engine,
     isPlaying,
     paragraphIndex,
-    playSegment,
+    playPosition,
+    prefetchNextChunk,
     speed,
     stopPlayback,
   ]);
@@ -818,15 +1150,16 @@ export function useBookNarrator({
   const jumpToParagraph = useCallback(
     (cIdx: number, pIdx: number, autoPlay = true) => {
       if (autoPlay) {
-        void playSegment(cIdx, pIdx);
+        void playPosition(cIdx, pIdx, 0);
       } else {
         stopPlayback();
+        loadedChunkRef.current = null;
         onPositionChange(cIdx, pIdx);
         setCurrentTime(0);
         setDuration(0);
       }
     },
-    [onPositionChange, playSegment, stopPlayback]
+    [onPositionChange, playPosition, stopPlayback]
   );
 
   const goPreviousParagraph = useCallback(() => {
@@ -845,11 +1178,11 @@ export function useBookNarrator({
   }, [book.chapters, chapterIndex, jumpToParagraph, paragraphIndex]);
 
   const goNextParagraph = useCallback(() => {
-    const next = getNextCoordinates(chapterIndex, paragraphIndex);
+    const next = getNextParagraphCoordinates(chapterIndex, paragraphIndex);
     if (next) {
       jumpToParagraph(next.cIdx, next.pIdx, isPlayingRef.current);
     }
-  }, [chapterIndex, getNextCoordinates, jumpToParagraph, paragraphIndex]);
+  }, [chapterIndex, getNextParagraphCoordinates, jumpToParagraph, paragraphIndex]);
 
   const seekBySeconds = useCallback(
     (delta: number) => {
@@ -866,58 +1199,29 @@ export function useBookNarrator({
       );
       audioRef.current.currentTime = nextTime;
       setCurrentTime(nextTime);
-      if (activeTimingsRef.current.length > 0) {
-        const nextWord = findWordIndexAtTime(activeTimingsRef.current, nextTime);
-        activeWordRef.current = nextWord;
-        setActiveWordIndex(nextWord);
-      }
+      syncPositionFromChunkTime(nextTime);
     },
-    [duration]
+    [duration, syncPositionFromChunkTime]
   );
 
-  const seekToTime = useCallback((time: number) => {
-    if (activePlaybackModeRef.current !== "studio" || !audioRef.current) return;
-    audioRef.current.currentTime = time;
-    setCurrentTime(time);
-    if (activeTimingsRef.current.length > 0) {
-      const nextWord = findWordIndexAtTime(activeTimingsRef.current, time);
-      activeWordRef.current = nextWord;
-      setActiveWordIndex(nextWord);
-    }
-  }, []);
+  const seekToTime = useCallback(
+    (time: number) => {
+      if (activePlaybackModeRef.current !== "studio" || !audioRef.current) return;
+      audioRef.current.currentTime = time;
+      setCurrentTime(time);
+      syncPositionFromChunkTime(time);
+    },
+    [syncPositionFromChunkTime]
+  );
 
   const seekToWord = useCallback(
     (wordIndex: number) => {
-      if (
-        activePlaybackModeRef.current === "studio" &&
-        audioRef.current &&
-        audioRef.current.src &&
-        activeTimingsRef.current.length > 0
-      ) {
-        const target = activeTimingsRef.current.find(
-          (t) => t.wordIndex === wordIndex
-        );
-        if (target) {
-          audioRef.current.currentTime = target.startSec;
-          setCurrentTime(target.startSec);
-          activeWordRef.current = wordIndex;
-          setActiveWordIndex(wordIndex);
-          if (audioRef.current.paused) {
-            audioRef.current.playbackRate = speed;
-            audioRef.current
-              .play()
-              .then(() => setIsPlaying(true))
-              .catch(() => void playSegment(chapterIndex, paragraphIndex));
-          }
-          return;
-        }
-      }
-      void playSegment(chapterIndex, paragraphIndex);
+      void playPosition(chapterIndex, paragraphIndex, wordIndex);
     },
-    [chapterIndex, paragraphIndex, playSegment, speed]
+    [chapterIndex, paragraphIndex, playPosition]
   );
 
-  // If user switches voice, tone, engine, Arabic sensitivity, or emotional prosody while playing, restart segment
+  // If user switches voice, tone, engine, Arabic sensitivity, or emotional prosody while playing, restart cleanly
   const prevSettingsRef = useRef({
     engine,
     voiceId,
@@ -945,8 +1249,11 @@ export function useBookNarrator({
       setActiveProsody(null);
     }
 
-    if (changed && isPlayingRef.current) {
-      void playSegment(chapterIndex, paragraphIndex);
+    if (changed) {
+      loadedChunkRef.current = null;
+      if (isPlayingRef.current) {
+        void playPosition(chapterIndex, paragraphIndex, 0);
+      }
     }
   }, [
     engine,
@@ -956,33 +1263,32 @@ export function useBookNarrator({
     emotionalProsody,
     chapterIndex,
     paragraphIndex,
-    playSegment,
+    playPosition,
   ]);
 
-  // Download entire active chapter as a merged .wav file
+  // Download entire active chapter as a merged .wav file using 3500-char blocks (reusing cached/pre-fetched audio)
   const exportChapterWav = useCallback(async () => {
     const chapter = book.chapters[chapterIndex];
-    if (!chapter || exportProgress.active) return;
+    const chapterChunks = bookChunks[chapterIndex] ?? [];
+    if (!chapter || chapterChunks.length === 0 || exportProgress.active) return;
 
     setErrorMessage(null);
     setExportProgress({
       active: true,
       current: 0,
-      total: chapter.paragraphs.length,
+      total: chapterChunks.length,
     });
 
     try {
       const buffers: Uint8Array<ArrayBuffer>[] = [];
-      for (let i = 0; i < chapter.paragraphs.length; i++) {
-        const prevCtx = getPreviousParagraphContext(chapterIndex, i);
+      for (let i = 0; i < chapterChunks.length; i++) {
+        const chunk = chapterChunks[i];
         const result = await fetchStudioClip(
-          chapter.paragraphs[i],
+          chunk.text,
           voiceId,
           toneId,
           arabicAware,
-          emotionalProsody,
-          prevCtx,
-          chapter.title
+          emotionalProsody
         );
         if (result.kind === "fallback") {
           throw new Error(
@@ -993,7 +1299,7 @@ export function useBookNarrator({
         setExportProgress({
           active: true,
           current: i + 1,
-          total: chapter.paragraphs.length,
+          total: chapterChunks.length,
         });
       }
 
@@ -1022,11 +1328,11 @@ export function useBookNarrator({
   }, [
     arabicAware,
     book,
+    bookChunks,
     chapterIndex,
     emotionalProsody,
     exportProgress.active,
     fetchStudioClip,
-    getPreviousParagraphContext,
     toneId,
     voiceId,
   ]);

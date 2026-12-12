@@ -1,9 +1,9 @@
-import { GoogleGenAI, ThinkingLevel, Type } from "@google/genai";
+import { GoogleGenAI, ThinkingLevel } from "@google/genai";
 
 export const GEMINI_KEY_STORAGE = "seslisayfa.gemini_api_key.v1";
 export const OPEN_API_KEY_MODAL_EVENT = "seslisayfa:open-api-key-modal";
 
-const VALID_VOICES = new Set(["Kore", "Charon", "Zephyr", "Fenrir", "Puck"]);
+const VALID_VOICES = new Set(["Charon", "Fenrir", "Puck"]);
 const TTS_MODELS = [
   "gemini-3.8-flash-lite-tts",
   "gemini-3.8-flash-tts",
@@ -44,7 +44,8 @@ function isQuotaExhaustedError(err: unknown): boolean {
   return (
     raw.includes("RESOURCE_EXHAUSTED") ||
     raw.includes("429") ||
-    raw.includes("Quota exceeded")
+    /too many requests/i.test(raw) ||
+    /quota/i.test(raw)
   );
 }
 
@@ -168,105 +169,31 @@ function detectPunctuationAndLexicalCues(text: string) {
   };
 }
 
-async function analyzeEmotionalProsodyClient(
-  ai: GoogleGenAI,
+function buildSingleRequestProsodyPlanClient(
   text: string,
-  prevContext: string,
-  chapterTitle: string,
-  baseStyle: string
+  baseStyle: string,
+  isArabicBlock: boolean
 ) {
   const local = detectPunctuationAndLexicalCues(text);
-  const fallbackPlan = {
+  const languageActorCue = isArabicBlock
+    ? "Perform as a seasoned male Classical Arabic (Fusha) audiobook narrator: naturally mirror the emotional context of each passage, vary warmth and cadence between narration and dialogue, and pause organically at punctuation and paragraph breaks."
+    : "Perform as a seasoned male Turkish literary audiobook narrator: naturally mirror the emotional context of each passage, vary warmth and cadence between narration and dialogue, and pause organically at punctuation and paragraph breaks.";
+
+  const punctuationSegment =
+    local.instructionParts.length > 0
+      ? ` Punctuation prosody: ${local.instructionParts.join("; ")}.`
+      : "";
+
+  return {
     emotionLabel: local.fallbackEmotion,
     intensity: local.fallbackIntensity,
     pacingCue: local.fallbackPacing,
     punctuationCues: local.cues,
-    ttsDirection:
-      local.instructionParts.length > 0
-        ? `${baseStyle}. Emotional mood: ${local.fallbackEmotion}. Punctuation prosody: ${local.instructionParts.join("; ")}.`
-        : `${baseStyle}. Emotional mood: ${local.fallbackEmotion}, natural expressive cadence.`,
+    ttsDirection: `${baseStyle}. ${languageActorCue} Dominant mood: ${local.fallbackEmotion} (${local.fallbackPacing}).${punctuationSegment}`.slice(
+      0,
+      540
+    ),
   };
-
-  if (isModelInCooldown("gemini-4-hydrogen")) {
-    return fallbackPlan;
-  }
-
-  const isArabicParagraph = isPredominantlyArabicText(text);
-
-  try {
-    const prompt = [
-      chapterTitle ? `Bölüm: ${chapterTitle}` : "",
-      prevContext ? `Önceki paragraf bağlamı: ${prevContext.slice(-450)}` : "",
-      `Seslendirilecek aktif paragraf:\n"""\n${text}\n"""`,
-      isArabicParagraph
-        ? "Görev: Bu Arapça edebi/klasik paragrafın duygusal bağlamını ve noktalama işaretlerini (!, ؟, ..., ،, ؛, «» tırnak içi diyaloglar) analiz et. Fasih Arapça (Fusha) konuşan erkek sesli kitap anlatıcısının bu paragrafı hangi duygu, tempo ve noktalama vurgusuyla okuması gerektiğini belirle."
-        : "Görev: Bu Türkçe edebi paragrafın duygusal bağlamını ve noktalama işaretlerini (!, ?, ..., —, :, tırnak içi diyaloglar) analiz et. Erkek sesli kitap anlatıcısının bu paragrafı hangi duygu, tempo ve noktalama vurgusuyla okuması gerektiğini belirle.",
-    ]
-      .filter(Boolean)
-      .join("\n\n");
-
-    const analysisPromise = ai.models.generateContent({
-      model: "gemini-4-hydrogen",
-      contents: prompt,
-      config: {
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-        responseMimeType: "application/json",
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            emotionLabel: { type: Type.STRING },
-            intensity: { type: Type.STRING },
-            pacingCue: { type: Type.STRING },
-            ttsDirection: { type: Type.STRING },
-          },
-          required: ["emotionLabel", "intensity", "pacingCue", "ttsDirection"],
-        },
-      },
-    });
-
-    const timeoutPromise = new Promise<null>((resolve) =>
-      setTimeout(() => resolve(null), 3800)
-    );
-
-    const response = await Promise.race([analysisPromise, timeoutPromise]);
-    if (!response || !response.text) {
-      return fallbackPlan;
-    }
-
-    const parsed = JSON.parse(response.text.trim()) as {
-      emotionLabel?: string;
-      intensity?: string;
-      pacingCue?: string;
-      ttsDirection?: string;
-    };
-
-    const validIntensity: "hafif" | "dengeli" | "güçlü" =
-      parsed.intensity === "hafif" || parsed.intensity === "güçlü"
-        ? parsed.intensity
-        : "dengeli";
-
-    const punctuationSuffix =
-      local.instructionParts.length > 0
-        ? ` Punctuation cues: ${local.instructionParts.join("; ")}.`
-        : "";
-
-    return {
-      emotionLabel: parsed.emotionLabel?.trim() || fallbackPlan.emotionLabel,
-      intensity: validIntensity,
-      pacingCue: parsed.pacingCue?.trim() || fallbackPlan.pacingCue,
-      punctuationCues: local.cues,
-      ttsDirection: `${baseStyle}. ${parsed.ttsDirection?.trim() || ""}${punctuationSuffix}`.slice(
-        0,
-        460
-      ),
-    };
-  } catch (err) {
-    if (isQuotaExhaustedError(err)) {
-      const retrySec = parseRetryDelaySeconds(err);
-      modelCooldownUntil.set("gemini-4-hydrogen", Date.now() + retrySec * 1000);
-    }
-    return fallbackPlan;
-  }
 }
 
 function parsePlainExtractedText(raw: string, fallbackTitle: string) {
@@ -329,15 +256,17 @@ async function handleClientTts(body: Record<string, unknown>): Promise<Response>
   if (!text) {
     return jsonResponse({ error: "Okunacak metin boş olamaz." }, 400);
   }
+  if (text.length > 4000) {
+    return jsonResponse(
+      { error: "Tek seferde okunacak metin bloğu en fazla 4000 karakter olabilir." },
+      400
+    );
+  }
 
   const voiceName = typeof body.voiceName === "string" ? body.voiceName : "Charon";
   const safeVoice = VALID_VOICES.has(voiceName) ? voiceName : "Charon";
   const arabicAware = body.arabicAware !== false;
   const emotionalProsody = body.emotionalProsody !== false;
-  const prevContext =
-    typeof body.prevContext === "string" ? body.prevContext.trim().slice(-500) : "";
-  const chapterTitle =
-    typeof body.chapterTitle === "string" ? body.chapterTitle.trim().slice(0, 120) : "";
   const rawStyle =
     typeof body.style === "string" && body.style.trim()
       ? body.style.trim().slice(0, 220)
@@ -356,7 +285,6 @@ async function handleClientTts(body: Record<string, unknown>): Promise<Response>
     : rawStyle ||
       "Warm, deep, natural male Turkish literary audiobook narrator with clear diction and unhurried pacing";
 
-  const ai = new GoogleGenAI({ apiKey });
   const ttsAi = new GoogleGenAI({ apiKey, apiVersion: "v1beta" });
 
   let prosody: {
@@ -368,12 +296,10 @@ async function handleClientTts(body: Record<string, unknown>): Promise<Response>
   let finalStyle = baseStyle;
 
   if (emotionalProsody) {
-    const plan = await analyzeEmotionalProsodyClient(
-      ai,
+    const plan = buildSingleRequestProsodyPlanClient(
       text,
-      prevContext,
-      chapterTitle,
-      baseStyle
+      baseStyle,
+      predominantlyArabic
     );
     finalStyle = plan.ttsDirection;
     prosody = {
@@ -404,6 +330,8 @@ async function handleClientTts(body: Record<string, unknown>): Promise<Response>
       finalStyle = `${finalStyle} Pronounce any Arabic words, Arabic-origin loanwords, and elongated vowels (â, î, û) accurately and naturally.`;
     }
   }
+
+  finalStyle = `${finalStyle} Honor paragraph breaks with brief, unhurried breath pauses. Strictly maintain a deep, warm adult male baritone voice throughout the entire reading — never switch to a female voice.`;
 
   let audioBase64: string | undefined;
   let hitQuotaOnAllModels = true;
@@ -505,9 +433,125 @@ async function handleClientExtractText(
     );
   }
 
+  const fileName = typeof body.fileName === "string" ? body.fileName : "";
+  const fallbackTitle = fileName
+    ? fileName.replace(/\.[^.]+$/, "")
+    : "Aktarılan Kitap";
+
+  const rawPages = Array.isArray(body.pages) ? body.pages : null;
+  if (rawPages && rawPages.length > 0) {
+    const safePages = rawPages
+      .slice(0, 6)
+      .filter(
+        (p: unknown): p is { fileBase64: string; mimeType: string; pageNum?: number } =>
+          Boolean(
+            p &&
+              typeof p === "object" &&
+              typeof (p as { fileBase64?: unknown }).fileBase64 === "string" &&
+              typeof (p as { mimeType?: unknown }).mimeType === "string"
+          )
+      );
+
+    if (safePages.length === 0) {
+      return jsonResponse({ error: "Geçerli sayfa görseli bulunamadı." }, 400);
+    }
+
+    try {
+      const ai = new GoogleGenAI({ apiKey });
+      const parts: Array<
+        { inlineData: { mimeType: string; data: string } } | { text: string }
+      > = [];
+      for (let i = 0; i < safePages.length; i++) {
+        const p = safePages[i];
+        const labelNum = typeof p.pageNum === "number" ? p.pageNum : i + 1;
+        parts.push({ text: `--- SAYFA ${labelNum} ---` });
+        parts.push({
+          inlineData: { mimeType: p.mimeType, data: p.fileBase64 },
+        });
+      }
+      parts.push({
+        text:
+          "Yukarıda sırayla verilen kitap sayfalarındaki (Türkçe veya tamamen Arapça olabilir) tüm okunabilir metni eksiksiz çıkar. " +
+          "Türkçe metinlerde şapkalı harfleri (â, î, û) ve kesme işaretlerini koru. " +
+          "Arapça sayfalarda sağdan sola doğal okuma sırasını, harekeleri (تشكيل) ve Arapça noktalama işaretlerini (، ؛ ؟) koru. " +
+          "Satır sonlarındaki tireyle bölünmüş kelimeleri birleştir, sayfa numaralarını ve üst/alt başlıkları atla. " +
+          "Yanıtı kesinlikle aşağıdaki düz metin şablonunda ver:\n" +
+          "BAŞLIK: <Kitap başlığı>\n" +
+          "YAZAR: <Yazar adı, görünmüyorsa Taranmış PDF>\n" +
+          "METİN:\n" +
+          "Her sayfa için ===SAYFA:<sayfa_no>=== satırıyla başla ve ardından o sayfanın paragraflarını aralarında bir boş satır bırakarak yaz.",
+      });
+
+      const response = await ai.models.generateContent({
+        model: "gemini-4-hydrogen",
+        contents: { parts },
+        config: { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } },
+      });
+
+      const rawOutput = (response.text ?? "").trim();
+      const normalized = rawOutput.replace(/\r\n/g, "\n");
+      let title = fallbackTitle;
+      let author = "Taranmış PDF";
+      const titleMatch = normalized.match(/^BAŞLIK:\s*(.+)$/im);
+      if (titleMatch?.[1]?.trim()) title = titleMatch[1].trim();
+      const authorMatch = normalized.match(/^YAZAR:\s*(.+)$/im);
+      if (authorMatch?.[1]?.trim()) author = authorMatch[1].trim();
+
+      const bodyIdx = normalized.search(/^METİN:\s*$/im);
+      const bodyStr =
+        bodyIdx >= 0
+          ? normalized.slice(bodyIdx).replace(/^METİN:\s*\n?/i, "").trim()
+          : normalized
+              .replace(/^BAŞLIK:.*$/gim, "")
+              .replace(/^YAZAR:.*$/gim, "")
+              .trim();
+
+      const pageSections = bodyStr.split(/^===SAYFA:\s*([^=\n]+)===$/im);
+      const chapters: Array<{ title: string; paragraphs: string[] }> = [];
+      if (pageSections.length >= 3) {
+        for (let i = 1; i < pageSections.length; i += 2) {
+          const pageLabel = (pageSections[i] || "").trim();
+          const sectionBody = (pageSections[i + 1] || "").trim();
+          const paragraphs = sectionBody
+            .split(/\n\s*\n+/)
+            .map((p) => p.replace(/\n+/g, " ").replace(/\s+/g, " ").trim())
+            .filter(Boolean);
+          if (paragraphs.length > 0) {
+            const numeric = Number(pageLabel);
+            const padded = Number.isFinite(numeric)
+              ? String(numeric).padStart(2, "0")
+              : pageLabel;
+            chapters.push({
+              title: `${padded}. Sayfa ${pageLabel}`,
+              paragraphs,
+            });
+          }
+        }
+      }
+
+      if (chapters.length === 0) {
+        const fallbackParsed = parsePlainExtractedText(rawOutput, fallbackTitle);
+        if (fallbackParsed.chapters.length === 0) {
+          return jsonResponse(
+            { error: "Bu sayfalarda okunabilir metin bulunamadı." },
+            422
+          );
+        }
+        return jsonResponse(fallbackParsed);
+      }
+
+      return jsonResponse({ title, author, chapters });
+    } catch (err) {
+      const raw = err instanceof Error ? err.message : String(err);
+      return jsonResponse(
+        { error: `Metin okuma hatası: ${raw.slice(0, 160)}` },
+        500
+      );
+    }
+  }
+
   const fileBase64 = typeof body.fileBase64 === "string" ? body.fileBase64 : "";
   const mimeType = typeof body.mimeType === "string" ? body.mimeType : "";
-  const fileName = typeof body.fileName === "string" ? body.fileName : "";
 
   if (!fileBase64 || !mimeType) {
     return jsonResponse({ error: "Dosya içeriği veya türü eksik." }, 400);
@@ -544,9 +588,6 @@ async function handleClientExtractText(
       },
     });
 
-    const fallbackTitle = fileName
-      ? fileName.replace(/\.[^.]+$/, "")
-      : "Aktarılan Kitap";
     const parsed = parsePlainExtractedText(
       (response.text ?? "").trim(),
       fallbackTitle
@@ -569,43 +610,46 @@ async function handleClientExtractText(
   }
 }
 
-let installed = false;
+let isStaticHostOnly = false;
+
+/**
+ * Calls the Express backend API first (server-side GEMINI_API_KEY).
+ * If deployed on a static-only host (e.g. GitHub Pages returning 404/405/HTML),
+ * seamlessly falls back to client-side Gemini execution without ever mutating window.fetch.
+ */
+export async function postAppApi(
+  endpoint: "/api/tts" | "/api/extract-text",
+  payload: Record<string, unknown>
+): Promise<Response> {
+  if (!isStaticHostOnly) {
+    try {
+      const serverRes = await window.fetch(endpoint, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+
+      const contentType = serverRes.headers.get("content-type") || "";
+      const looksLikeMissingBackend =
+        serverRes.status === 404 ||
+        serverRes.status === 405 ||
+        !contentType.includes("application/json");
+
+      if (!looksLikeMissingBackend) {
+        return serverRes;
+      }
+      isStaticHostOnly = true;
+    } catch {
+      isStaticHostOnly = true;
+    }
+  }
+
+  if (endpoint === "/api/tts") {
+    return handleClientTts(payload);
+  }
+  return handleClientExtractText(payload);
+}
 
 export function installClientApiInterceptor(): void {
-  if (installed || typeof window === "undefined") return;
-  installed = true;
-
-  const originalFetch = window.fetch.bind(window);
-
-  window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
-    const urlStr =
-      typeof input === "string"
-        ? input
-        : input instanceof URL
-        ? input.href
-        : input.url;
-
-    const isTts = urlStr.endsWith("/api/tts") || urlStr.includes("/api/tts?");
-    const isExtract =
-      urlStr.endsWith("/api/extract-text") ||
-      urlStr.includes("/api/extract-text?");
-
-    if (!isTts && !isExtract) {
-      return originalFetch(input, init);
-    }
-
-    let parsedBody: Record<string, unknown> = {};
-    if (init?.body && typeof init.body === "string") {
-      try {
-        parsedBody = JSON.parse(init.body) as Record<string, unknown>;
-      } catch {
-        parsedBody = {};
-      }
-    }
-
-    if (isTts) {
-      return handleClientTts(parsedBody);
-    }
-    return handleClientExtractText(parsedBody);
-  };
+  // No-op: never assign to readonly window.fetch; use postAppApi directly instead.
 }

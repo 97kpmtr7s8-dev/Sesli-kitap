@@ -1,9 +1,10 @@
 import "dotenv/config";
+import crypto from "node:crypto";
 import express from "express";
 import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { GoogleGenAI, ThinkingLevel, Type } from "@google/genai";
+import { GoogleGenAI, ThinkingLevel } from "@google/genai";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -57,6 +58,11 @@ interface CachedServerTts {
 
 const MAX_TTS_CACHE_ENTRIES = 60;
 const ttsAudioCache = new Map<string, CachedServerTts>();
+const MAX_OCR_CACHE_ENTRIES = 30;
+const ocrResultCache = new Map<
+  string,
+  { title: string; author: string; chapters: Array<{ title: string; paragraphs: string[] }> }
+>();
 const modelCooldownUntil = new Map<string, number>();
 
 function isQuotaExhaustedError(err: unknown): boolean {
@@ -64,7 +70,8 @@ function isQuotaExhaustedError(err: unknown): boolean {
   return (
     raw.includes("RESOURCE_EXHAUSTED") ||
     raw.includes("429") ||
-    raw.includes("Quota exceeded")
+    /too many requests/i.test(raw) ||
+    /quota/i.test(raw)
   );
 }
 
@@ -130,6 +137,29 @@ function setCachedTts(key: string, value: CachedServerTts): void {
     }
   }
   ttsAudioCache.set(key, value);
+}
+
+function getCachedOcr(key: string) {
+  const hit = ocrResultCache.get(key);
+  if (!hit) return undefined;
+  ocrResultCache.delete(key);
+  ocrResultCache.set(key, hit);
+  return hit;
+}
+
+function setCachedOcr(
+  key: string,
+  value: { title: string; author: string; chapters: Array<{ title: string; paragraphs: string[] }> }
+): void {
+  if (ocrResultCache.has(key)) {
+    ocrResultCache.delete(key);
+  } else if (ocrResultCache.size >= MAX_OCR_CACHE_ENTRIES) {
+    const oldestKey = ocrResultCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      ocrResultCache.delete(oldestKey);
+    }
+  }
+  ocrResultCache.set(key, value);
 }
 
 function formatGeminiError(
@@ -350,121 +380,35 @@ function detectPunctuationAndLexicalCues(text: string): {
   };
 }
 
-async function analyzeEmotionalProsody(
+/**
+ * Builds rich audiobook prosody and voice-acting directions locally in zero API calls
+ * so TTS completes in a single Gemini API request with natural emotional intonation.
+ */
+function buildSingleRequestProsodyPlan(
   text: string,
-  prevContext: string,
-  chapterTitle: string,
-  baseStyle: string
-): Promise<ProsodyPlan> {
+  baseStyle: string,
+  isArabicBlock: boolean
+): ProsodyPlan {
   const local = detectPunctuationAndLexicalCues(text);
-  const fallbackPlan: ProsodyPlan = {
+  const languageActorCue = isArabicBlock
+    ? "Perform as a seasoned male Classical Arabic (Fusha) audiobook narrator: naturally mirror the emotional context of each passage, vary warmth and cadence between narration and dialogue, and pause organically at punctuation and paragraph breaks."
+    : "Perform as a seasoned male Turkish literary audiobook narrator: naturally mirror the emotional context of each passage, vary warmth and cadence between narration and dialogue, and pause organically at punctuation and paragraph breaks.";
+
+  const punctuationSegment =
+    local.instructionParts.length > 0
+      ? ` Punctuation prosody: ${local.instructionParts.join("; ")}.`
+      : "";
+
+  return {
     emotionLabel: local.fallbackEmotion,
     intensity: local.fallbackIntensity,
     pacingCue: local.fallbackPacing,
     punctuationCues: local.cues,
-    ttsDirection:
-      local.instructionParts.length > 0
-        ? `${baseStyle}. Emotional mood: ${local.fallbackEmotion}. Punctuation prosody: ${local.instructionParts.join("; ")}.`
-        : `${baseStyle}. Emotional mood: ${local.fallbackEmotion}, natural expressive cadence.`,
+    ttsDirection: `${baseStyle}. ${languageActorCue} Dominant mood: ${local.fallbackEmotion} (${local.fallbackPacing}).${punctuationSegment}`.slice(
+      0,
+      540
+    ),
   };
-
-  if (!process.env.GEMINI_API_KEY || isModelInCooldown("gemini-4-hydrogen")) {
-    return fallbackPlan;
-  }
-
-  const isArabicParagraph = isPredominantlyArabicText(text);
-
-  try {
-    const prompt = [
-      chapterTitle ? `Bölüm: ${chapterTitle}` : "",
-      prevContext ? `Önceki paragraf bağlamı: ${prevContext.slice(-450)}` : "",
-      `Seslendirilecek aktif paragraf:\n"""\n${text}\n"""`,
-      isArabicParagraph
-        ? "Görev: Bu Arapça edebi/klasik paragrafın duygusal bağlamını ve noktalama işaretlerini (!, ؟, ..., ،, ؛, «» tırnak içi diyaloglar) analiz et. Fasih Arapça (Fusha) konuşan erkek sesli kitap anlatıcısının bu paragrafı hangi duygu, tempo ve noktalama vurgusuyla okuması gerektiğini belirle."
-        : "Görev: Bu Türkçe edebi paragrafın duygusal bağlamını ve noktalama işaretlerini (!, ?, ..., —, :, tırnak içi diyaloglar) analiz et. Erkek sesli kitap anlatıcısının bu paragrafı hangi duygu, tempo ve noktalama vurgusuyla okuması gerektiğini belirle.",
-    ]
-      .filter(Boolean)
-      .join("\n\n");
-
-    // Bound analysis latency to 3.8s so narration never stalls
-    const analysisPromise = ai.models.generateContent({
-      model: "gemini-4-hydrogen",
-      contents: prompt,
-      config: {
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-        responseMimeType: "application/json",
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            emotionLabel: {
-              type: Type.STRING,
-              description:
-                "Kısa Türkçe duygu/ton etiketi (2-4 kelime, örn. 'Hüzünlü ve Pişman', 'Meraklı ve Gergin', 'Ağırbaşlı ve Hikmetli')",
-            },
-            intensity: {
-              type: Type.STRING,
-              description: "Duygu yoğunluğu: 'hafif', 'dengeli' veya 'güçlü'",
-            },
-            pacingCue: {
-              type: Type.STRING,
-              description:
-                "Kısa Türkçe tempo ve duraksama tarifi (2-5 kelime, örn. 'Yavaş ve içe dönük', 'Canlı ve akıcı')",
-            },
-            ttsDirection: {
-              type: Type.STRING,
-              description: isArabicParagraph
-                ? "Concise English voice-acting direction (max 240 chars) for a male Classical Arabic (Fusha) audiobook narrator describing exact emotional delivery, accurate makharij/harakat, breath pauses on Arabic punctuation (؟, !, ..., ؛, ،), and dialogue nuance."
-                : "Concise English voice-acting direction (max 240 chars) for a male Turkish audiobook narrator describing exact emotional delivery, breath pauses on punctuation (?, !, ..., dashes), and dialogue nuance.",
-            },
-          },
-          required: ["emotionLabel", "intensity", "pacingCue", "ttsDirection"],
-        },
-      },
-    });
-
-    const timeoutPromise = new Promise<null>((resolve) =>
-      setTimeout(() => resolve(null), 3800)
-    );
-
-    const response = await Promise.race([analysisPromise, timeoutPromise]);
-    if (!response || !response.text) {
-      return fallbackPlan;
-    }
-
-    const parsed = JSON.parse(response.text.trim()) as {
-      emotionLabel?: string;
-      intensity?: string;
-      pacingCue?: string;
-      ttsDirection?: string;
-    };
-
-    const validIntensity: "hafif" | "dengeli" | "güçlü" =
-      parsed.intensity === "hafif" || parsed.intensity === "güçlü"
-        ? parsed.intensity
-        : "dengeli";
-
-    const punctuationSuffix =
-      local.instructionParts.length > 0
-        ? ` Punctuation cues: ${local.instructionParts.join("; ")}.`
-        : "";
-
-    return {
-      emotionLabel: parsed.emotionLabel?.trim() || fallbackPlan.emotionLabel,
-      intensity: validIntensity,
-      pacingCue: parsed.pacingCue?.trim() || fallbackPlan.pacingCue,
-      punctuationCues: local.cues,
-      ttsDirection: `${baseStyle}. ${parsed.ttsDirection?.trim() || ""}${punctuationSuffix}`.slice(
-        0,
-        460
-      ),
-    };
-  } catch (err) {
-    if (isQuotaExhaustedError(err)) {
-      const retrySec = parseRetryDelaySeconds(err);
-      modelCooldownUntil.set("gemini-4-hydrogen", Date.now() + retrySec * 1000);
-    }
-    return fallbackPlan;
-  }
 }
 
 async function createServer() {
@@ -503,8 +447,6 @@ async function createServer() {
         style,
         arabicAware = true,
         emotionalProsody = true,
-        prevContext = "",
-        chapterTitle = "",
       } = req.body ?? {};
 
       if (typeof text !== "string" || !text.trim()) {
@@ -516,7 +458,7 @@ async function createServer() {
       if (trimmedText.length > 4000) {
         res.status(400).json({
           error:
-            "Tek seferde okunacak paragraf en fazla 4000 karakter olabilir.",
+            "Tek seferde okunacak metin bloğu en fazla 4000 karakter olabilir.",
         });
         return;
       }
@@ -564,15 +506,10 @@ async function createServer() {
       let finalStyle = baseStyle;
 
       if (emotionalProsody) {
-        const safePrev =
-          typeof prevContext === "string" ? prevContext.trim().slice(-500) : "";
-        const safeChapter =
-          typeof chapterTitle === "string" ? chapterTitle.trim().slice(0, 120) : "";
-        const plan = await analyzeEmotionalProsody(
+        const plan = buildSingleRequestProsodyPlan(
           trimmedText,
-          safePrev,
-          safeChapter,
-          baseStyle
+          baseStyle,
+          predominantlyArabic
         );
         finalStyle = plan.ttsDirection;
         prosody = {
@@ -618,8 +555,8 @@ async function createServer() {
         }
       }
 
-      // Lock adult male baritone voice consistency throughout the entire paragraph
-      finalStyle = `${finalStyle} Strictly maintain a deep, warm adult male baritone voice throughout the entire reading — never switch to a female voice.`;
+      // Lock adult male baritone voice consistency and natural paragraph breathing across the 3500-char block
+      finalStyle = `${finalStyle} Honor paragraph breaks with brief, unhurried breath pauses. Strictly maintain a deep, warm adult male baritone voice throughout the entire reading — never switch to a female voice.`;
 
       let audioBase64: string | undefined;
       let hitQuotaOnAllModels = true;
@@ -725,10 +662,146 @@ async function createServer() {
     }
   });
 
-  // Extract clean readable book text from photographed book pages (JPEG/PNG/WEBP) or scanned PDF pages
+  // Extract clean readable book text from photographed book pages or batched scanned PDF pages (1 API call per batch)
   app.post("/api/extract-text", async (req, res) => {
     try {
-      const { fileBase64, mimeType, fileName } = req.body ?? {};
+      const { fileBase64, mimeType, fileName, pages } = req.body ?? {};
+
+      const isBatchRequest = Array.isArray(pages) && pages.length > 0;
+      const fallbackTitle =
+        typeof fileName === "string" && fileName
+          ? fileName.replace(/\.[^.]+$/, "")
+          : "Aktarılan Kitap";
+
+      if (isBatchRequest) {
+        const safePages = pages
+          .slice(0, 6)
+          .filter(
+            (p: unknown): p is { fileBase64: string; mimeType: string; pageNum?: number } =>
+              Boolean(
+                p &&
+                  typeof p === "object" &&
+                  typeof (p as { fileBase64?: unknown }).fileBase64 === "string" &&
+                  (p as { fileBase64: string }).fileBase64.trim().length > 0 &&
+                  typeof (p as { mimeType?: unknown }).mimeType === "string" &&
+                  VALID_OCR_MIMES.has((p as { mimeType: string }).mimeType)
+              )
+          );
+
+        if (safePages.length === 0) {
+          res.status(400).json({ error: "Geçerli sayfa görseli bulunamadı." });
+          return;
+        }
+
+        const hash = crypto.createHash("sha256");
+        for (const p of safePages) {
+          hash.update(p.mimeType).update(p.fileBase64);
+        }
+        const ocrCacheKey = `batch-${hash.digest("hex")}`;
+        const cachedBatch = getCachedOcr(ocrCacheKey);
+        if (cachedBatch) {
+          res.json({ ...cachedBatch, cached: true });
+          return;
+        }
+
+        const parts: Array<
+          { inlineData: { mimeType: string; data: string } } | { text: string }
+        > = [];
+        for (let i = 0; i < safePages.length; i++) {
+          const p = safePages[i];
+          const labelNum = typeof p.pageNum === "number" ? p.pageNum : i + 1;
+          parts.push({ text: `--- SAYFA ${labelNum} ---` });
+          parts.push({
+            inlineData: {
+              mimeType: p.mimeType,
+              data: p.fileBase64,
+            },
+          });
+        }
+        parts.push({
+          text:
+            "Yukarıda sırayla verilen kitap sayfalarındaki (Türkçe veya tamamen Arapça olabilir) tüm okunabilir metni eksiksiz çıkar. " +
+            "Türkçe metinlerde şapkalı harfleri (â, î, û) ve kesme işaretlerini koru. " +
+            "Arapça sayfalarda veya metin içindeki Arapça kelimelerde sağdan sola doğal okuma sırasını, harekeleri (تشكيل) ve Arapça noktalama işaretlerini (، ؛ ؟) koru. " +
+            "Satır sonlarındaki tireyle bölünmüş kelimeleri birleştir, sayfa numaralarını ve üst/alt başlıkları atla. " +
+            "Yanıtı kesinlikle aşağıdaki düz metin şablonunda ver (ek açıklama veya markdown kodu yazma):\n" +
+            "BAŞLIK: <Kitap başlığı>\n" +
+            "YAZAR: <Yazar adı, görünmüyorsa Taranmış PDF>\n" +
+            "METİN:\n" +
+            "Her sayfa için ===SAYFA:<sayfa_no>=== satırıyla başla ve ardından o sayfanın paragraflarını aralarında bir boş satır bırakarak yaz.",
+        });
+
+        const response = await withRetry(() =>
+          ai.models.generateContent({
+            model: "gemini-4-hydrogen",
+            contents: { parts },
+            config: {
+              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            },
+          })
+        );
+
+        const rawOutput = (response.text ?? "").trim();
+        const normalized = rawOutput.replace(/\r\n/g, "\n");
+        let title = fallbackTitle;
+        let author = "Taranmış PDF";
+        const titleMatch = normalized.match(/^BAŞLIK:\s*(.+)$/im);
+        if (titleMatch?.[1]?.trim()) title = titleMatch[1].trim();
+        const authorMatch = normalized.match(/^YAZAR:\s*(.+)$/im);
+        if (authorMatch?.[1]?.trim()) author = authorMatch[1].trim();
+
+        const bodyIdx = normalized.search(/^METİN:\s*$/im);
+        const body =
+          bodyIdx >= 0
+            ? normalized.slice(bodyIdx).replace(/^METİN:\s*\n?/i, "").trim()
+            : normalized
+                .replace(/^BAŞLIK:.*$/gim, "")
+                .replace(/^YAZAR:.*$/gim, "")
+                .trim();
+
+        const pageSections = body.split(/^===SAYFA:\s*([^=\n]+)===$/im);
+        const chapters: Array<{ title: string; paragraphs: string[] }> = [];
+
+        if (pageSections.length >= 3) {
+          for (let i = 1; i < pageSections.length; i += 2) {
+            const pageLabel = (pageSections[i] || "").trim();
+            const sectionBody = (pageSections[i + 1] || "").trim();
+            const paragraphs = sectionBody
+              .split(/\n\s*\n+/)
+              .map((p) => p.replace(/\n+/g, " ").replace(/\s+/g, " ").trim())
+              .filter(Boolean);
+            if (paragraphs.length > 0) {
+              const numeric = Number(pageLabel);
+              const padded = Number.isFinite(numeric)
+                ? String(numeric).padStart(2, "0")
+                : pageLabel;
+              chapters.push({
+                title: `${padded}. Sayfa ${pageLabel}`,
+                paragraphs,
+              });
+            }
+          }
+        }
+
+        if (chapters.length === 0) {
+          const fallbackParsed = parsePlainExtractedText(rawOutput, fallbackTitle);
+          if (fallbackParsed.chapters.length === 0) {
+            res.status(422).json({
+              error:
+                "Bu sayfalarda okunabilir metin bulunamadı. Daha net bir belge deneyin.",
+            });
+            return;
+          }
+          setCachedOcr(ocrCacheKey, fallbackParsed);
+          res.json(fallbackParsed);
+          return;
+        }
+
+        const resultPayload = { title, author, chapters };
+        setCachedOcr(ocrCacheKey, resultPayload);
+        res.json(resultPayload);
+        return;
+      }
 
       if (typeof fileBase64 !== "string" || !fileBase64.trim()) {
         res.status(400).json({ error: "Dosya içeriği eksik." });
@@ -738,6 +811,17 @@ async function createServer() {
         res.status(400).json({
           error: "Desteklenmeyen dosya türü. Lütfen PDF, JPEG, PNG veya WEBP yükleyin.",
         });
+        return;
+      }
+
+      const singleCacheKey = `single-${crypto
+        .createHash("sha256")
+        .update(mimeType)
+        .update(fileBase64)
+        .digest("hex")}`;
+      const cachedSingle = getCachedOcr(singleCacheKey);
+      if (cachedSingle) {
+        res.json({ ...cachedSingle, cached: true });
         return;
       }
 
@@ -772,11 +856,6 @@ async function createServer() {
         })
       );
 
-      const fallbackTitle =
-        typeof fileName === "string" && fileName
-          ? fileName.replace(/\.[^.]+$/, "")
-          : "Aktarılan Kitap";
-
       const rawOutput = (response.text ?? "").trim();
       const parsed = parsePlainExtractedText(rawOutput, fallbackTitle);
 
@@ -788,6 +867,7 @@ async function createServer() {
         return;
       }
 
+      setCachedOcr(singleCacheKey, parsed);
       res.json(parsed);
     } catch (err) {
       console.error("[/api/extract-text] Error:", err);

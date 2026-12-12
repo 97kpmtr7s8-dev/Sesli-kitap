@@ -5,6 +5,7 @@ import {
   decodeTextBufferWithArabicSupport,
   isPredominantlyArabic,
 } from "../utils/arabicText";
+import { postAppApi } from "../utils/clientGeminiApi";
 import {
   compressImageFileToJpegBase64,
   extractPdfBook,
@@ -168,14 +169,10 @@ export function ImportBookModal({
 
       try {
         const { base64, mimeType } = await compressImageFileToJpegBase64(file);
-        const res = await fetch("/api/extract-text", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            fileBase64: base64,
-            mimeType,
-            fileName: file.name,
-          }),
+        const res = await postAppApi("/api/extract-text", {
+          fileBase64: base64,
+          mimeType,
+          fileName: file.name,
         });
 
         const data = (await res.json().catch(() => ({}))) as {
